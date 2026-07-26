@@ -43,6 +43,8 @@ The SDK includes a resilient caching layer that wraps service methods.
 - **InMemoryCacheAdapter**: A default, zero-dependency in-memory cache.
 - **Resilience**: Caching is non-blocking and failure-tolerant. Cache errors are isolated from the main request flow.
 - **Observability**: Developers can monitor cache health via lifecycle hooks.
+- **Key format**: Every cached entry uses a structured key of the form `{domain}:{method}:{guildId}[:{secondaryId}][:{walletAddress}]`. See [Key Composition](./cache-adapters.md#key-composition) for the exact template per service method.
+- **TTL**: A single global `cacheTtl` (in milliseconds) is applied uniformly to all entries. There is no per-call TTL override. See [TTL Precedence](./cache-adapters.md#ttl-precedence) for details and a worked example.
 
 ## Data Flow
 
