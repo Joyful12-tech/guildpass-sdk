@@ -388,7 +388,10 @@ const client = new GuildPassClient({
 
 The hook receives a `CacheErrorHookPayload` containing the operation name (`get`, `set`, `delete`, `clear`), the affected `key` (if any), and the original `error`.
 
-For full details on implementing custom cache adapters — including TTL semantics, `deleteByPrefix`, serialisation, and production examples — see the [Cache Adapters Guide](./cache-adapters.md).
+For full details on implementing custom cache adapters — including exact key formats, TTL semantics, `deleteByPrefix`, serialisation, and production examples — see the [Cache Adapters Guide](./cache-adapters.md).
+
+- [Key Composition](./cache-adapters.md#key-composition) — exact key template for every service method, with notes on address normalisation.
+- [TTL Precedence](./cache-adapters.md#ttl-precedence) — how `cacheTtl` is applied, semantics of `undefined` vs `0`, and a worked example.
 
 ### Security Note
 

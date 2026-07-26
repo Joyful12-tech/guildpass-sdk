@@ -35,15 +35,108 @@ interface CacheAdapter {
   - `invalidateWalletCache()` falls back to clearing the **entire** cache.
 - **Must never throw.**
 
-## TTL Semantics
+## Key Composition
 
-| `ttl` parameter    | Behaviour                                                        |
-| :----------------- | :--------------------------------------------------------------- |
-| `undefined`        | Never expire. Store until explicitly deleted or evicted by LRU.  |
-| `0`                | Never expire (equivalent to `undefined`).                        |
-| `> 0`              | Expire after `ttl` milliseconds.                                 |
+Every cache key is built from a **domain prefix** followed by the method name and the public identifiers that uniquely distinguish the result. Keys never contain secrets (API keys, tokens, signatures).
 
-The SDK passes `cacheTtl` (from client config) as the `ttl` argument. Methods that accept a per-call override subtract elapsed time from the deadline before storing.
+| Method | Key format |
+| :----- | :--------- |
+| `access.checkAccess` | `access:checkAccess:{guildId}:{resourceId}:{walletAddress}` |
+| `access.checkRoleAccess` | `access:checkRoleAccess:{guildId}:{roleId}:{walletAddress}` |
+| `membership.getMembership` | `membership:getMembership:{guildId}:{walletAddress}` |
+| `membership.isMember` | `membership:getMembership:{guildId}:{walletAddress}` (delegates to `getMembership`) |
+| `roles.getRoles` | `roles:getRoles:{guildId}` |
+| `roles.getUserRoles` | `roles:getUserRoles:{guildId}:{walletAddress}` |
+| `guilds.getGuild` | `guilds:getGuild:{guildId}` |
+| `guilds.getGuildConfig` | `guilds:getGuildConfig:{guildId}` |
+
+**Notes:**
+
+- `{walletAddress}` is always normalised to **lowercase** before being inserted into the key (via `normaliseAddress`). Mixed-case and checksum addresses produce the same key.
+- `{guildId}` and `{resourceId}` / `{roleId}` are used as-is (they are validated but not transformed).
+- `invalidateWalletCache` uses the prefix `wallet:{walletAddress}:` (with the address lowercased). The `wallet:` domain is reserved for this purpose; no SDK service method writes keys under this prefix.
+- Segment order within a key always follows: **domain → method → guildId → secondary identifier → walletAddress**.
+
+### Example keys
+
+```
+access:checkAccess:prime-guild:premium-docs:0xd8da6bf26964af9d7eed9e03e53415d37aa96045
+access:checkRoleAccess:prime-guild:admin:0xd8da6bf26964af9d7eed9e03e53415d37aa96045
+membership:getMembership:prime-guild:0xd8da6bf26964af9d7eed9e03e53415d37aa96045
+roles:getRoles:prime-guild
+roles:getUserRoles:prime-guild:0xd8da6bf26964af9d7eed9e03e53415d37aa96045
+guilds:getGuild:prime-guild
+guilds:getGuildConfig:prime-guild
+```
+
+## TTL Precedence
+
+The SDK applies a **single, global TTL** to all cached entries. There is no per-call TTL override — every `cache.set()` call receives `cacheTtl` from the client configuration unchanged.
+
+### Precedence rules (highest to lowest)
+
+| Priority | Source | Effect |
+| :------: | :----- | :----- |
+| 1 | `cacheTtl` not set (omitted or `undefined`) | Entries never expire (`ttl` passed to adapter is `undefined`). |
+| 2 | `cacheTtl: N` (positive integer, ms) | All entries expire after `N` milliseconds. |
+
+There is no per-call override mechanism. The `withCache` helper always passes `this.cacheTtl` as the TTL argument, regardless of which service method or which request options are used.
+
+### TTL semantics per `ttl` value received by the adapter
+
+| `ttl` value        | `InMemoryCacheAdapter` behaviour | Custom adapter expectation |
+| :----------------- | :------------------------------- | :------------------------- |
+| `undefined`        | `expiresAt` set to `null` — entry lives forever. | Store without expiry. |
+| `> 0` (ms)         | `expiresAt = Date.now() + ttl` — entry expires after `ttl` ms. | Store with expiry of `ttl` ms. |
+| `0`                | `expiresAt = Date.now() + 0 = Date.now()` — entry is considered expired on the very next `get` call. | Treat as an immediate expiry (effectively a pass-through with no caching). |
+
+> ⚠️ **Note on `ttl: 0`:** The existing `TTL Semantics` table in an earlier version of this document stated that `0` was equivalent to `undefined` (never expire). This is incorrect. The actual `InMemoryCacheAdapter` implementation sets `expiresAt = Date.now() + 0`, meaning the entry expires immediately. Do not rely on `cacheTtl: 0` to disable expiry — omit `cacheTtl` entirely (or do not pass it) to achieve never-expire behaviour.
+
+### Worked example
+
+```typescript
+// Client initialised with a 60-second global TTL.
+const client = new GuildPassClient({
+  apiUrl: 'https://api.guildpass.xyz',
+  cache: new InMemoryCacheAdapter(),
+  cacheTtl: 60_000, // 60 000 ms = 60 s
+});
+
+// First call — cache miss; network request is made.
+// cache.set('guilds:getGuild:prime-guild', result, 60_000) is called.
+const guild = await client.guilds.getGuild({ guildId: 'prime-guild' });
+
+// Second call within 60 s — cache hit; no network request.
+const guildAgain = await client.guilds.getGuild({ guildId: 'prime-guild' });
+
+// After 60 s the entry expires; the next call triggers a fresh network request.
+```
+
+All service methods — `checkAccess`, `getMembership`, `getRoles`, `getGuild`, etc. — receive the same `60_000` ms TTL. There is no way to assign a different TTL to individual methods without implementing a custom `CacheAdapter` that inspects the key prefix and applies its own per-domain expiry logic.
+
+### Per-domain TTL via a custom adapter
+
+If you need different TTLs per domain (e.g., guild metadata cached for 5 minutes, access checks for 30 seconds), implement this in a custom adapter:
+
+```typescript
+const DOMAIN_TTL: Record<string, number> = {
+  'guilds:': 5 * 60_000,    // 5 minutes
+  'access:': 30_000,        // 30 seconds
+  'membership:': 60_000,    // 1 minute
+  'roles:': 2 * 60_000,     // 2 minutes
+};
+
+const customAdapter: CacheAdapter = {
+  async set<T>(key: string, value: T, ttl?: number): Promise<void> {
+    const domainKey = Object.keys(DOMAIN_TTL).find((prefix) => key.startsWith(prefix));
+    const effectiveTtl = domainKey !== undefined ? DOMAIN_TTL[domainKey] : ttl;
+    // ... store with effectiveTtl
+  },
+  // ... other methods
+};
+```
+
+See the [SDK Guide](./sdk-guide.md#caching-and-request-deduplication) for full caching patterns.
 
 ## Error Isolation
 
